@@ -13,13 +13,21 @@
 #   health-monitor.sh --forget-port N     stop monitoring port N
 #   health-monitor.sh --forget-service X  stop monitoring service X
 
+# No -e: checks are meant to keep running and report what they can even if
+# one command fails, rather than aborting the whole run.
 set -uo pipefail
 
 # ============================================================
 # CONFIG — fill these in
 # ============================================================
+# Telegram credentials live in health-monitor.env (next to this script), not
+# here — that file is gitignored so a real token never lands in git history.
+# setup.sh creates it with placeholders on first install.
 TELEGRAM_BOT_TOKEN="PUT_YOUR_BOT_TOKEN_HERE"
 TELEGRAM_CHAT_ID="PUT_YOUR_CHAT_ID_HERE"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ENV_FILE="${SCRIPT_DIR}/health-monitor.env"
+[ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
 DISK_WARN_PCT=85
 MEM_WARN_PCT=90
@@ -27,7 +35,7 @@ LOAD_MULTIPLIER=1.5
 TEMP_WARN_C=75
 DISKS_TO_CHECK="/"
 PING_HOST="1.1.1.1"
-DNS_TEST_DOMAIN="example.com"
+DNS_TEST_DOMAIN="google.com"
 
 # systemd services matching these patterns are never auto-tracked (noise).
 # Remove entries here if you actually want them monitored too.
@@ -45,6 +53,12 @@ TODAY=$(date +%Y-%m-%d)
 HOSTNAME_SHORT=$(hostname)
 PROBLEMS_FOUND=0
 
+# Prevent overlapping runs (e.g. cron firing again before a slow run finishes)
+# from racing on the registry/state files.
+LOCK_FILE="${STATE_DIR}/.lock"
+exec 200>"$LOCK_FILE"
+flock -n 200 || { echo "Another instance is already running, exiting."; exit 0; }
+
 PORT_REGISTRY="${STATE_DIR}/known_ports.tsv"
 PORT_IGNORE="${STATE_DIR}/ignored_ports.tsv"
 SVC_REGISTRY="${STATE_DIR}/known_services.tsv"
@@ -55,13 +69,15 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >> "$LOG_FILE"; }
 
 send_telegram() {
     local msg="$1"
-    if [ "$TELEGRAM_BOT_TOKEN" = "PUT_YOUR_BOT_TOKEN_HERE" ]; then
+    if [ "$TELEGRAM_BOT_TOKEN" = "PUT_YOUR_BOT_TOKEN_HERE" ] || [ "$TELEGRAM_CHAT_ID" = "PUT_YOUR_CHAT_ID_HERE" ]; then
         log "TELEGRAM NOT CONFIGURED — would have sent: $msg"
         return
     fi
-    curl -s -m 10 -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+    local http_code
+    http_code=$(curl -s -m 10 -o /dev/null -w '%{http_code}' -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
         -d chat_id="${TELEGRAM_CHAT_ID}" -d parse_mode="Markdown" \
-        --data-urlencode text="$msg" >/dev/null 2>&1
+        --data-urlencode text="$msg")
+    [ "$http_code" = "200" ] || log "TELEGRAM SEND FAILED (HTTP ${http_code:-?}): $msg"
 }
 
 get_state() { local f="${STATE_DIR}/${1}.state"; [ -f "$f" ] && cat "$f" || echo "UNKNOWN"; }
@@ -70,6 +86,20 @@ set_state() { echo "$2" > "${STATE_DIR}/${1}.state"; }
 report() {
     local key="$1" status="$2" detail="$3" prev
     prev=$(get_state "$key")
+    # No prior state means this is the first time we've ever checked this
+    # key — establish the baseline silently. A FAIL right out of the gate is
+    # still worth alerting on; a bare OK is not a "recovery" from anything.
+    if [ "$prev" = "UNKNOWN" ]; then
+        set_state "$key" "$status"
+        if [ "$status" = "FAIL" ]; then
+            send_telegram "🔴 *${HOSTNAME_SHORT}*: ${key} problem
+${detail}"
+            log "ALERT [$key] -> FAIL (initial): $detail"
+        else
+            log "BASELINE [$key] -> OK"
+        fi
+        return
+    fi
     if [ "$status" != "$prev" ]; then
         if [ "$status" = "FAIL" ]; then
             send_telegram "🔴 *${HOSTNAME_SHORT}*: ${key} problem
@@ -87,9 +117,10 @@ ${detail}"
 if [ "${1:-}" = "--forget-port" ]; then
     port="${2:-}"
     [ -z "$port" ] && { echo "Usage: $0 --forget-port <port>"; exit 1; }
+    case "$port" in ''|*[!0-9]*) echo "Port must be numeric"; exit 1 ;; esac
     echo "$port" >> "$PORT_IGNORE"
     sort -u -o "$PORT_IGNORE" "$PORT_IGNORE"
-    grep -v "^${port}	" "$PORT_REGISTRY" > "${PORT_REGISTRY}.tmp" || true
+    awk -F'\t' -v k="$port" '$1 != k' "$PORT_REGISTRY" > "${PORT_REGISTRY}.tmp"
     mv "${PORT_REGISTRY}.tmp" "$PORT_REGISTRY"
     rm -f "${STATE_DIR}/port_${port}.state"
     echo "Port ${port} will no longer be monitored."
@@ -100,7 +131,7 @@ if [ "${1:-}" = "--forget-service" ]; then
     [ -z "$svc" ] && { echo "Usage: $0 --forget-service <name>"; exit 1; }
     echo "$svc" >> "$SVC_IGNORE"
     sort -u -o "$SVC_IGNORE" "$SVC_IGNORE"
-    grep -v "^${svc}	" "$SVC_REGISTRY" > "${SVC_REGISTRY}.tmp" || true
+    awk -F'\t' -v k="$svc" '$1 != k' "$SVC_REGISTRY" > "${SVC_REGISTRY}.tmp"
     mv "${SVC_REGISTRY}.tmp" "$SVC_REGISTRY"
     rm -f "${STATE_DIR}/service_${svc}.state"
     echo "Service '${svc}' will no longer be monitored."
@@ -123,11 +154,20 @@ if [ "${1:-}" = "--status" ]; then
 fi
 
 # ---------- generic registry sync: discovers new items, alerts on loss ----------
-# Args: label, registry_file, ignore_file, name-of-global-assoc-array-of-current-items, first_run(0/1)
+# Args: label, registry_file, ignore_file, name-of-global-assoc-array-of-current-items, first_run(0/1), discovery_ok(0/1)
 sync_registry() {
     local label="$1" registry_file="$2" ignore_file="$3"
     local -n current_ref="$4"
     local first_run="$5"
+    local discovery_ok="${6:-1}"
+
+    # If the discovery command itself failed this run, an empty result means
+    # "we don't know", not "everything disappeared" — skip rather than
+    # firing a FAIL alert for every previously-tracked item.
+    if [ "$discovery_ok" -eq 0 ]; then
+        log "Skipping ${label} sync — discovery command failed this run"
+        return
+    fi
 
     declare -A known=()
     declare -A ignored=()
@@ -165,21 +205,29 @@ sync_registry() {
 
 # ---------- discover listening ports (skip loopback-only) ----------
 declare -A PORTS_SEEN=()
-while IFS= read -r line; do
-    [ -z "$line" ] && continue
-    local_addr=$(echo "$line" | awk '{print $4}')
-    port="${local_addr##*:}"
-    addr="${local_addr%:*}"
-    case "$port" in ''|*[!0-9]*) continue ;; esac
-    case "$addr" in 127.*|::1|*%lo|"[::1]") continue ;; esac
-    proc=$(echo "$line" | grep -oP '(?<=\(\(")[^"]+' | head -1)
-    [ -z "$proc" ] && proc="unknown"
-    PORTS_SEEN["$port"]="$proc"
-done < <(ss -H -ltnp 2>/dev/null)
+PORTS_OK=1
+ss_output=$(ss -H -ltnp 2>/dev/null) || PORTS_OK=0
+if [ "$PORTS_OK" -eq 1 ]; then
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        local_addr=$(echo "$line" | awk '{print $4}')
+        port="${local_addr##*:}"
+        addr="${local_addr%:*}"
+        case "$port" in ''|*[!0-9]*) continue ;; esac
+        case "$addr" in 127.*|::1|*%lo|"[::1]") continue ;; esac
+        # Relies on GNU grep's -P (PCRE); on grep without PCRE support this
+        # silently yields no match and proc falls back to "unknown" below.
+        proc=$(echo "$line" | grep -oP '(?<=\(\(")[^"]+' | head -1)
+        [ -z "$proc" ] && proc="unknown"
+        PORTS_SEEN["$port"]="$proc"
+    done <<< "$ss_output"
+else
+    log "WARNING: 'ss' failed — skipping port discovery this run"
+fi
 
 FIRST_RUN_PORTS=0
 [ -s "$PORT_REGISTRY" ] || FIRST_RUN_PORTS=1
-sync_registry "port" "$PORT_REGISTRY" "$PORT_IGNORE" PORTS_SEEN "$FIRST_RUN_PORTS"
+sync_registry "port" "$PORT_REGISTRY" "$PORT_IGNORE" PORTS_SEEN "$FIRST_RUN_PORTS" "$PORTS_OK"
 
 # ---------- discover running systemd services ----------
 declare -A SERVICES_SEEN=()
@@ -190,16 +238,22 @@ should_ignore_service() {
     done
     return 1
 }
-while IFS= read -r unit; do
-    [ -z "$unit" ] && continue
-    unit="${unit%.service}"
-    should_ignore_service "$unit" && continue
-    SERVICES_SEEN["$unit"]="$unit"
-done < <(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}')
+SERVICES_OK=1
+systemctl_output=$(systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk '{print $1}') || SERVICES_OK=0
+if [ "$SERVICES_OK" -eq 1 ]; then
+    while IFS= read -r unit; do
+        [ -z "$unit" ] && continue
+        unit="${unit%.service}"
+        should_ignore_service "$unit" && continue
+        SERVICES_SEEN["$unit"]="$unit"
+    done <<< "$systemctl_output"
+else
+    log "WARNING: 'systemctl' failed — skipping service discovery this run"
+fi
 
 FIRST_RUN_SVC=0
 [ -s "$SVC_REGISTRY" ] || FIRST_RUN_SVC=1
-sync_registry "service" "$SVC_REGISTRY" "$SVC_IGNORE" SERVICES_SEEN "$FIRST_RUN_SVC"
+sync_registry "service" "$SVC_REGISTRY" "$SVC_IGNORE" SERVICES_SEEN "$FIRST_RUN_SVC" "$SERVICES_OK"
 
 # ---------- Disk ----------
 for mount in $DISKS_TO_CHECK; do
@@ -242,6 +296,8 @@ temp_c=""
 if command -v vcgencmd >/dev/null 2>&1; then
     temp_c=$(vcgencmd measure_temp 2>/dev/null | grep -oP '[0-9.]+')
 elif [ -f /sys/class/thermal/thermal_zone0/temp ]; then
+    # Assumes zone0 is the CPU package, true on the EeePC this targets but
+    # not guaranteed on multi-zone hardware.
     raw=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
     [ -n "$raw" ] && temp_c=$(awk -v r="$raw" 'BEGIN{printf "%.1f", r/1000}')
 fi

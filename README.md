@@ -61,12 +61,15 @@ Shows every tracked port/service and its current OK/FAIL state, plus what's on t
 sudo bash setup.sh
 ```
 
-Then edit the installed script and fill in your token/chat ID:
+Then edit the generated env file and fill in your token/chat ID:
 
 ```bash
-sudo nano /opt/health-monitor/health-monitor.sh
-# set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID near the top
+sudo nano /opt/health-monitor/health-monitor.env
 ```
+
+This file is separate from the script on purpose — it's created with
+placeholders on first install and never touched by upgrades, so your real
+token never has to live inside the (version-controlled) script itself.
 
 Test it manually:
 
@@ -105,4 +108,5 @@ Note: ports are not filtered by pattern — every non-loopback listening port ge
 ```bash
 sudo crontab -l | grep -v health-monitor.sh | sudo crontab -
 sudo rm -rf /opt/health-monitor /var/lib/health-monitor /var/log/health-monitor*.log
+sudo rm -f /etc/logrotate.d/health-monitor
 ```
